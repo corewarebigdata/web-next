@@ -1,0 +1,828 @@
+'use client';
+
+import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import {
+  Typography, Card, Tabs, Row, Col, Tag, Table, Select, Input,
+  Radio, Slider, Checkbox, Space, Spin, Collapse, message,
+  Statistic, Segmented, InputNumber,
+} from 'antd';
+import {
+  SearchOutlined,
+} from '@ant-design/icons';
+import ReactECharts from 'echarts-for-react';
+import type { ColumnsType } from 'antd/es/table';
+import { REGIME_COLOR, REGIME_LABEL, VERDICT_COLOR, VERDICT_LABEL, SCORE_WEIGHTS } from '@/lib/constants';
+import { prepareChartData } from '@/lib/indicators';
+import {
+  buildKlineOption, buildSectorBar, buildSectorTrendLine,
+  buildFactorTrend, buildScoreDecomposition,
+} from '@/lib/echarts-builders';
+
+const { Title, Text } = Typography;
+
+/* ── 类型 ─────────────────────────────────────── */
+type Row = Record<string, unknown>;
+
+interface StockItem { ts_code: string; stock_name: string; sector_code?: string }
+interface SectorItem { sector_code: string; sector_name: string; c1_rank: number; c3_rank: number; c4_rank: number; stock_count?: number }
+
+/* ── 工具函数 ─────────────────────────────────── */
+const n = (v: unknown): number => { const f = Number(v); return isNaN(f) ? 0 : f; };
+const ns = (v: unknown): number | null => { if (v == null) return null; const f = Number(v); return isNaN(f) ? null : f; };
+const fmtPct = (v: unknown, scale = 100) => { const f = ns(v); return f == null ? 'N/A' : `${(f * scale >= 0 ? '+' : '')}${(f * scale).toFixed(2)}%`; };
+const fmtNum = (v: unknown, d = 2) => { const f = ns(v); return f == null ? 'N/A' : f.toFixed(d); };
+
+function dateRange(choice: string): [string, string] {
+  const now = new Date();
+  const daysMap: Record<string, number> = { '近3月': 90, '近6月': 180, '近1年': 365, '近2年': 730, '近3年': 1095, '全部': 3000 };
+  const days = daysMap[choice] ?? 365;
+  const start = new Date(now.getTime() - days * 86400000);
+  const fmt = (d: Date) => d.toISOString().slice(0, 10);
+  return [fmt(start), fmt(now)];
+}
+
+function verdict(score: number, regime: string): [string, string] {
+  if (regime === 'RISK') return ['回避', 'AVOID'];
+  if (score >= 4.0) return ['介入', 'BUY'];
+  if (score >= 3.0) return ['观察', 'WATCH'];
+  return ['回避', 'AVOID'];
+}
+
+function scoreDots(score: number, max = 5): React.ReactNode {
+  const color = score >= 4 ? '#4caf50' : score >= 3 ? '#ff9800' : '#f44336';
+  return (
+    <div style={{ display: 'flex', gap: 3 }}>
+      {Array.from({ length: max }, (_, i) => (
+        <span key={i} style={{
+          width: 8, height: 8, borderRadius: '50%',
+          background: i < score ? color : '#333', display: 'inline-block',
+        }} />
+      ))}
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════ */
+/* 主页面                                           */
+/* ════════════════════════════════════════════════ */
+export default function DashboardPage() {
+  /* 全局状态 */
+  const [stockList, setStockList] = useState<StockItem[]>([]);
+  const [sectorList, setSectorList] = useState<SectorItem[]>([]);
+  const [regime, setRegime] = useState<Row | null>(null);
+  const [selectedTs, setSelectedTs] = useState('');
+  const [selectedSector, setSelectedSector] = useState('');
+  const [searchText, setSearchText] = useState('');
+  const [freq, setFreq] = useState<'D' | 'W' | 'M'>('D');
+  const [rangeChoice, setRangeChoice] = useState('近1年');
+  const [showBB, setShowBB] = useState(true);
+  const [showMACD, setShowMACD] = useState(true);
+  const [showRSI, setShowRSI] = useState(true);
+  const [showKDJ, setShowKDJ] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  /* 初始化加载 */
+  useEffect(() => {
+    Promise.all([
+      fetch('/api/stocks/list').then((r) => r.json()),
+      fetch('/api/sectors/list').then((r) => r.json()),
+      fetch('/api/market/regime').then((r) => r.json()),
+    ])
+      .then(([stocks, sectors, reg]) => {
+        setStockList(stocks);
+        setSectorList(sectors);
+        setRegime(reg);
+        if (stocks.length > 0) setSelectedTs(stocks[0].ts_code);
+      })
+      .catch(() => message.error('加载基础数据失败'))
+      .finally(() => setLoading(false));
+  }, []);
+
+  /* 股票搜索过滤 */
+  const filteredStocks = useMemo(() => {
+    if (!searchText) return stockList;
+    const kw = searchText.toUpperCase();
+    return stockList.filter((s) => s.ts_code.includes(kw) || (s.stock_name || '').includes(kw));
+  }, [stockList, searchText]);
+
+  /* 联动板块 */
+  useEffect(() => {
+    if (selectedTs && stockList.length > 0) {
+      const stock = stockList.find((s) => s.ts_code === selectedTs);
+      if (stock?.sector_code) setSelectedSector(stock.sector_code);
+    }
+  }, [selectedTs, stockList]);
+
+  const curRegime = String(regime?.market_regime ?? 'RANGE');
+
+  // 所有 hooks 在前，条件渲染在后
+  if (loading) return <Spin size="large" style={{ marginTop: 100 }} />;
+
+  return (
+    <div>
+      {/* 顶部市场状态 */}
+      <Row gutter={16} align="middle" style={{ marginBottom: 16 }}>
+        <Col>
+          <Tag
+            color={REGIME_COLOR[curRegime]}
+            style={{ fontSize: 14, fontWeight: 700, padding: '4px 16px' }}
+          >
+            {REGIME_LABEL[curRegime] ?? curRegime}
+          </Tag>
+        </Col>
+        <Col>
+          <Text type="secondary" style={{ fontSize: 11 }}>
+            第{n(regime?.regime_days)}天 · {String(regime?.trade_date ?? '')}
+          </Text>
+        </Col>
+      </Row>
+
+      {/* 控件栏 */}
+      <Card size="small" variant="borderless" style={{ marginBottom: 16 }}>
+        <Row gutter={12} align="middle">
+          <Col span={4}>
+            <Input
+              prefix={<SearchOutlined />}
+              placeholder="搜索代码或名称"
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+              size="small"
+              allowClear
+            />
+          </Col>
+          <Col span={5}>
+            <Select
+              showSearch
+              value={selectedTs || undefined}
+              onChange={setSelectedTs}
+              placeholder="选择股票"
+              size="small"
+              style={{ width: '100%' }}
+              options={filteredStocks.map((s) => ({
+                value: s.ts_code,
+                label: `${s.ts_code} ${s.stock_name}`,
+              }))}
+              filterOption={(input, option) =>
+                (option?.label as string)?.toUpperCase().includes(input.toUpperCase()) ?? false
+              }
+            />
+          </Col>
+          <Col span={4}>
+            <Select
+              value={selectedSector || undefined}
+              onChange={setSelectedSector}
+              placeholder="板块"
+              size="small"
+              style={{ width: '100%' }}
+              allowClear
+              options={sectorList.map((s) => ({
+                value: s.sector_code,
+                label: `${s.sector_code} ${s.sector_name}`,
+              }))}
+            />
+          </Col>
+          <Col>
+            <Segmented
+              size="small"
+              value={freq}
+              onChange={(v) => setFreq(v as 'D' | 'W' | 'M')}
+              options={[
+                { label: '日K', value: 'D' },
+                { label: '周K', value: 'W' },
+                { label: '月K', value: 'M' },
+              ]}
+            />
+          </Col>
+          <Col span={4}>
+            <Slider
+              min={0} max={5} step={null}
+              marks={{ 0: '3月', 1: '6月', 2: '1年', 3: '2年', 4: '3年', 5: '全部' }}
+              value={['近3月', '近6月', '近1年', '近2年', '近3年', '全部'].indexOf(rangeChoice)}
+              onChange={(v) => setRangeChoice(['近3月', '近6月', '近1年', '近2年', '近3年', '全部'][v])}
+            />
+          </Col>
+          <Col>
+            <Space size={4}>
+              <Checkbox checked={showBB} onChange={(e) => setShowBB(e.target.checked)}>BB</Checkbox>
+              <Checkbox checked={showMACD} onChange={(e) => setShowMACD(e.target.checked)}>MACD</Checkbox>
+              <Checkbox checked={showRSI} onChange={(e) => setShowRSI(e.target.checked)}>RSI</Checkbox>
+              <Checkbox checked={showKDJ} onChange={(e) => setShowKDJ(e.target.checked)}>KDJ</Checkbox>
+            </Space>
+          </Col>
+        </Row>
+      </Card>
+
+      <Tabs
+        items={[
+          {
+            key: 'analysis',
+            label: '决策分析',
+            children: (
+              <AnalysisTab
+                tsCode={selectedTs}
+                regime={curRegime}
+                rangeChoice={rangeChoice}
+                freq={freq}
+                chartOpts={{ showBB, showMACD, showRSI, showKDJ }}
+              />
+            ),
+          },
+          {
+            key: 'sector',
+            label: '板块视图',
+            children: <SectorTab sectorList={sectorList} selectedSector={selectedSector} />,
+          },
+          {
+            key: 'portfolio',
+            label: '持仓与信号',
+            children: <PortfolioTab regime={curRegime} regimeDate={String(regime?.trade_date ?? '')} />,
+          },
+        ]}
+      />
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════ */
+/* TAB 1: 决策分析                                    */
+/* ════════════════════════════════════════════════ */
+function AnalysisTab({
+  tsCode, regime, rangeChoice, freq, chartOpts,
+}: {
+  tsCode: string;
+  regime: string;
+  rangeChoice: string;
+  freq: 'D' | 'W' | 'M';
+  chartOpts: { showBB: boolean; showMACD: boolean; showRSI: boolean; showKDJ: boolean };
+}) {
+  const [dash, setDash] = useState<Row | null>(null);
+  const [klineData, setKlineData] = useState<Row[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const [start, end] = useMemo(() => dateRange(rangeChoice), [rangeChoice]);
+
+  useEffect(() => {
+    if (!tsCode) return;
+    setLoading(true);
+    Promise.all([
+      fetch(`/api/stocks/dashboard?ts_code=${tsCode}`).then((r) => r.json()),
+      fetch(`/api/stocks/kline?ts_code=${tsCode}&start=${start}&end=${end}`).then((r) => r.json()),
+    ])
+      .then(([d, k]) => { setDash(d); setKlineData(k); })
+      .catch(() => message.error('加载股票数据失败'))
+      .finally(() => setLoading(false));
+  }, [tsCode, start, end]);
+
+  // K线数据准备（所有 hooks 必须在条件检查之前）
+  const chartData = useMemo(
+    () => prepareChartData([...klineData] as Record<string, string | number | null>[], chartOpts),
+    [klineData, chartOpts],
+  );
+
+  const stockName = String(dash?.stock_name ?? tsCode);
+  const score = n(dash?.composite_score);
+  const maB = n(dash?.ma_bull_score);
+
+  const klineOption = useMemo(
+    () => buildKlineOption(chartData, `${stockName} (${tsCode}) ${{ D: '日K', W: '周K', M: '月K' }[freq]}`, chartOpts),
+    [chartData, stockName, tsCode, freq, chartOpts],
+  );
+
+  // 条件渲染：所有 hooks 必须在条件检查之前调用
+  if (!tsCode) return <Text type="secondary">请选择股票</Text>;
+  if (loading) return <Spin style={{ marginTop: 40 }} />;
+  if (klineData.length === 0) return <Text type="secondary">所选区间无行情数据</Text>;
+
+  const hasDash = dash != null;
+  const maT = String(dash?.ma_trend ?? 'FLAT');
+  const mfiPct = ns(dash?.mfi_pct);
+  const rfiPct = ns(dash?.rfi_pct);
+  const mfiCont = ns(dash?.mfi_cont_5d);
+  const mfNet5d = ns(dash?.mf_net_5d);
+  const secC1 = n(dash?.sector_c1_rank);
+  const secC3 = n(dash?.sector_c3_rank);
+  const secC4 = n(dash?.sector_c4_rank);
+  const signalType = String(dash?.signal_type ?? '');
+  const sectorCode = String(dash?.sector_code ?? '');
+
+  const [verdictText, verdictType] = verdict(score, regime);
+  const scoreColor = score >= 4 ? '#4caf50' : score >= 3 ? '#ff9800' : '#f44336';
+  const verdictColor = VERDICT_COLOR[verdictType] ?? '#888';
+  const chartHeight = 500 + [chartOpts.showMACD, chartOpts.showRSI, chartOpts.showKDJ].filter(Boolean).length * 100;
+
+  /* 最新行情 */
+  const last = chartData[chartData.length - 1] ?? {};
+  const closeVal = n(last.close_qfq);
+  const pctVal = n(last.pct_chg);
+  const pctColor = pctVal > 0 ? '#ef232a' : pctVal < 0 ? '#14b143' : '#888';
+
+  return (
+    <div>
+      {/* 决策卡片 */}
+      <Card
+        variant="borderless"
+        style={{
+          marginBottom: 16,
+          background: `linear-gradient(135deg, ${verdictColor}11, ${verdictColor}22)`,
+          border: `1.5px solid ${verdictColor}`,
+        }}
+      >
+        <Row gutter={24} align="middle">
+          <Col style={{ minWidth: 120 }}>
+            <Text type="secondary" style={{ fontSize: 12 }}>交易决策</Text>
+            <div style={{ fontSize: 36, fontWeight: 900, color: verdictColor, letterSpacing: 2 }}>
+              {verdictText}
+            </div>
+            <Tag color={score >= 4 && maB === 2 ? 'green' : regime === 'RISK' || score < 2.5 ? 'red' : 'orange'}
+              style={{ marginTop: 4 }}>
+              {score >= 4 && maB === 2 ? '低风险' : regime === 'RISK' || score < 2.5 ? '高风险' : '中风险'}
+            </Tag>
+          </Col>
+          <Col style={{ minWidth: 100, textAlign: 'center' }}>
+            <div style={{ fontSize: 42, fontWeight: 900, color: '#eee', lineHeight: 1 }}>
+              {score.toFixed(1)}<span style={{ fontSize: 18, color: '#666' }}>/5</span>
+            </div>
+            <div style={{ fontSize: 11, color: '#888', marginTop: 2 }}>综合得分</div>
+            <div style={{ marginTop: 6, background: '#222', borderRadius: 4, height: 6, width: 80 }}>
+              <div style={{ background: scoreColor, height: 6, borderRadius: 4, width: `${score / 5 * 100}%` }} />
+            </div>
+          </Col>
+          <Col flex={1} style={{ borderLeft: '1px solid #333', paddingLeft: 24 }}>
+            <div style={{ fontSize: 18, fontWeight: 700, color: '#eee' }}>
+              {stockName}
+              <span style={{ fontSize: 12, color: '#666', fontWeight: 400, marginLeft: 8 }}>{tsCode}</span>
+            </div>
+            <div style={{ margin: '6px 0' }}>
+              <span style={{ fontSize: 24, fontWeight: 700, color: '#eee' }}>{closeVal.toFixed(2)}</span>
+              <span style={{ color: pctColor, marginLeft: 10, fontSize: 15, fontWeight: 700 }}>{pctVal >= 0 ? '+' : ''}{pctVal.toFixed(2)}%</span>
+            </div>
+            <Space>
+              <Tag color={REGIME_COLOR[regime]} style={{ fontWeight: 700 }}>{REGIME_LABEL[regime] ?? regime}</Tag>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                均线{maB === 2 ? '多头' : maB === 1 ? '部分多头' : '空头'}
+                {hasDash && dash?.circ_mv ? ` | 流通${(n(dash.circ_mv) / 10000).toFixed(0)}亿` : ''}
+              </Text>
+            </Space>
+          </Col>
+          <Col style={{ textAlign: 'right', minWidth: 120 }}>
+            <div style={{ fontSize: 11, color: '#666', marginBottom: 4 }}>当前信号</div>
+            <div style={{
+              fontSize: 20, fontWeight: 900,
+              color: signalType === 'BUY' ? '#4caf50' : signalType === 'SELL' ? '#f44336' : '#888',
+            }}>
+              {signalType || '—'}
+            </div>
+          </Col>
+        </Row>
+      </Card>
+
+      {/* 三维度因子面板 */}
+      {hasDash && (
+        <Row gutter={12} style={{ marginBottom: 16 }}>
+          <Col span={8}>
+            <FactorCard
+              title="资金面 — 主力意图"
+              items={[
+                { name: '主力净流入占比 (A1)', value: fmtPct(mfiPct), score: n(dash?.a1_score) },
+                { name: '散户净卖出占比 (A2)', value: fmtPct(rfiPct), score: n(dash?.a2_score) },
+                { name: '主力持续流入天数 (A3)', value: mfiCont != null ? `${Math.round(mfiCont)}天` : 'N/A', score: n(dash?.a3_score) },
+              ]}
+              footer={
+                <div>
+                  <div style={{ fontSize: 11, color: '#666' }}>5日净流入</div>
+                  <div style={{ fontSize: 15, fontWeight: 700, color: (mfNet5d ?? 0) > 0 ? '#4caf50' : '#f44336' }}>
+                    {mfNet5d != null ? `${(mfNet5d / 10000).toFixed(1)}亿` : 'N/A'}
+                  </div>
+                </div>
+              }
+            />
+          </Col>
+          <Col span={8}>
+            <FactorCard
+              title="技术面 — 价格结构"
+              items={[
+                { name: '20日动量 (B1)', value: fmtPct(dash?.b1_momentum_20d, 1), score: n(dash?.b1_score) },
+                { name: '均线多头排列 (B2)', value: `${maT} ${maB === 2 ? 'MA5>MA20>MA60' : maB === 1 ? '部分多头' : '空头排列'}`, score: n(dash?.b2_score) },
+                { name: '近10日涨停次数 (B4)', value: `${n(dash?.b4_score)} 次`, score: n(dash?.b4_score) },
+              ]}
+              footer={
+                <div>
+                  <div style={{ fontSize: 11, color: '#666' }}>今日换手率</div>
+                  <div style={{ fontSize: 15, fontWeight: 700, color: '#eee' }}>{fmtNum(dash?.turnover_rate)}%</div>
+                </div>
+              }
+            />
+          </Col>
+          <Col span={8}>
+            <FactorCard
+              title="板块面 — 行业环境"
+              items={[
+                { name: '板块资金流强度 (C1)', value: `${secC1 >= 4 ? '强' : secC1 >= 3 ? '中' : '弱'} (${secC1}/5)`, score: secC1 },
+                { name: '板块上涨扩散度 (C3)', value: `${secC3 >= 4 ? '强' : secC3 >= 3 ? '中' : '弱'} (${secC3}/5)`, score: secC3 },
+                { name: '板块动量 (C4)', value: `${secC4 >= 4 ? '强' : secC4 >= 3 ? '中' : '弱'} (${secC4}/5)`, score: secC4 },
+              ]}
+              footer={
+                <div>
+                  <div style={{ fontSize: 11, color: '#666' }}>所属板块</div>
+                  <div style={{ fontSize: 13, fontWeight: 600, color: '#ccc' }}>{sectorCode || '未分类'}</div>
+                </div>
+              }
+            />
+          </Col>
+        </Row>
+      )}
+
+      {/* K线图 */}
+      <ReactECharts option={klineOption} style={{ height: chartHeight }} />
+
+      {/* 因子历史趋势 */}
+      <FactorHistoryPanel tsCode={tsCode} />
+    </div>
+  );
+}
+
+/* ── 因子卡片组件 ─────────────────────────────── */
+function FactorCard({
+  title, items, footer,
+}: {
+  title: string;
+  items: { name: string; value: string; score: number }[];
+  footer?: React.ReactNode;
+}) {
+  return (
+    <Card size="small" variant="borderless" style={{ height: '100%' }}>
+      <div style={{ fontSize: 13, fontWeight: 700, color: '#aaa', borderBottom: '1px solid #2a2a3a', paddingBottom: 6, marginBottom: 10 }}>
+        {title}
+      </div>
+      {items.map((item) => (
+        <div key={item.name} style={{ marginBottom: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 2 }}>
+            <span style={{ fontSize: 12, color: '#888' }}>{item.name}</span>
+            <span style={{ fontSize: 12, fontWeight: 600, color: item.score >= 4 ? '#4caf50' : item.score >= 3 ? '#ff9800' : '#f44336' }}>
+              {item.value}
+            </span>
+          </div>
+          {scoreDots(item.score)}
+        </div>
+      ))}
+      {footer && (
+        <div style={{ marginTop: 12, paddingTop: 8, borderTop: '1px solid #2a2a3a' }}>
+          {footer}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/* ── 因子历史面板 ─────────────────────────────── */
+function FactorHistoryPanel({ tsCode }: { tsCode: string }) {
+  const [data, setData] = useState<Row[]>([]);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    if (!tsCode || !expanded) return;
+    fetch(`/api/stocks/factor-history?ts_code=${tsCode}&days=60`)
+      .then((r) => r.json())
+      .then(setData)
+      .catch(() => {});
+  }, [tsCode, expanded]);
+
+  const optionA = useMemo(() =>
+    data.length > 0
+      ? buildFactorTrend(data, [
+          { col: 'a1_mfi_pct', name: 'A1 主力净流入%', color: '#ef7c8e' },
+          { col: 'a2_rfi_pct', name: 'A2 散户净卖出%', color: '#f48fb1' },
+          { col: 'a3_mfi_cont_5d', name: 'A3 主力持续天数', color: '#e57373' },
+          { col: 'a4_pv_diverge_5d', name: 'A4 量价背离', color: '#ef9a9a' },
+        ], '资金面因子 (A系列)')
+      : null,
+  [data]);
+
+  const optionB = useMemo(() =>
+    data.length > 0
+      ? buildFactorTrend(data, [
+          { col: 'b1_momentum_20d', name: 'B1 20日动量', color: '#4fc3f7' },
+          { col: 'b2_ma_bull_score', name: 'B2 均线多头', color: '#29b6f6' },
+          { col: 'b3_rel_strength', name: 'B3 相对强度', color: '#81d4fa' },
+          { col: 'b4_limit_up_10d', name: 'B4 涨停次数', color: '#b3e5fc' },
+        ], '技术面因子 (B系列)')
+      : null,
+  [data]);
+
+  return (
+    <Collapse
+      ghost
+      style={{ marginTop: 16 }}
+      onChange={(keys) => setExpanded(keys.includes('fh'))}
+      items={[{
+        key: 'fh',
+        label: '因子历史趋势（60日）',
+        children: data.length > 0 ? (
+          <Row gutter={16}>
+            <Col span={12}>{optionA && <ReactECharts option={optionA} style={{ height: 280 }} />}</Col>
+            <Col span={12}>{optionB && <ReactECharts option={optionB} style={{ height: 280 }} />}</Col>
+          </Row>
+        ) : (
+          <Text type="secondary">无因子历史数据</Text>
+        ),
+      }]}
+    />
+  );
+}
+
+/* ════════════════════════════════════════════════ */
+/* TAB 2: 板块视图                                    */
+/* ════════════════════════════════════════════════ */
+function SectorTab({
+  sectorList, selectedSector,
+}: {
+  sectorList: SectorItem[];
+  selectedSector: string;
+}) {
+  const [trendData, setTrendData] = useState<Row[]>([]);
+  const [stocksData, setStocksData] = useState<Row[]>([]);
+  const [curSector, setCurSector] = useState(selectedSector);
+
+  useEffect(() => { if (selectedSector) setCurSector(selectedSector); }, [selectedSector]);
+
+  useEffect(() => {
+    if (!curSector) return;
+    Promise.all([
+      fetch(`/api/sectors/trend?sector_code=${curSector}&days=30`).then((r) => r.json()),
+      fetch(`/api/sectors/stocks?sector_code=${curSector}`).then((r) => r.json()),
+    ])
+      .then(([t, s]) => { setTrendData(t); setStocksData(s); })
+      .catch(() => {});
+  }, [curSector]);
+
+  const barOption = useMemo(() => buildSectorBar(sectorList as unknown as Row[]), [sectorList]);
+  const trendOption = useMemo(() => buildSectorTrendLine(trendData, curSector), [trendData, curSector]);
+
+  const sectorName = sectorList.find((s) => s.sector_code === curSector)?.sector_name ?? curSector;
+
+  const stockCols: ColumnsType<Row> = [
+    { title: '代码', dataIndex: 'ts_code', key: 'ts_code', width: 100 },
+    { title: '名称', dataIndex: 'stock_name', key: 'stock_name', width: 80 },
+    { title: '收盘', dataIndex: 'close_qfq', key: 'close_qfq', width: 70, render: (v: number) => v?.toFixed(2) },
+    {
+      title: '涨跌%', dataIndex: 'pct_chg', key: 'pct_chg', width: 70,
+      render: (v: number) => <span style={{ color: v > 0 ? '#ef232a' : v < 0 ? '#14b143' : '#888' }}>{v?.toFixed(2)}%</span>,
+    },
+    { title: '多头', dataIndex: 'ma_bull_score', key: 'ma_bull_score', width: 50 },
+    { title: '主力%', dataIndex: 'mfi_pct', key: 'mfi_pct', width: 60 },
+    { title: '持续', dataIndex: 'mfi_cont_5d', key: 'mfi_cont_5d', width: 50 },
+    { title: '综合分', dataIndex: 'composite_score', key: 'composite_score', width: 70, sorter: (a: Row, b: Row) => n(a.composite_score) - n(b.composite_score) },
+    {
+      title: '信号', dataIndex: 'signal_type', key: 'signal_type', width: 60,
+      render: (v: string) => v ? <Tag color={v === 'BUY' ? 'green' : v === 'SELL' ? 'red' : 'default'}>{v}</Tag> : '—',
+    },
+  ];
+
+  return (
+    <div>
+      <Title level={5}>板块资金强度排行</Title>
+      <Row gutter={16}>
+        <Col span={10}>
+          <ReactECharts option={barOption} style={{ height: 600 }} />
+        </Col>
+        <Col span={14}>
+          {curSector && (
+            <>
+              <Text strong>{sectorName}</Text>
+              <Text type="secondary" style={{ marginLeft: 8 }}>近期资金趋势</Text>
+              {trendData.length > 0 && <ReactECharts option={trendOption} style={{ height: 130 }} />}
+              <Table
+                dataSource={stocksData}
+                columns={stockCols}
+                rowKey="ts_code"
+                size="small"
+                pagination={false}
+                scroll={{ y: 400 }}
+                style={{ marginTop: 8 }}
+              />
+            </>
+          )}
+        </Col>
+      </Row>
+    </div>
+  );
+}
+
+/* ════════════════════════════════════════════════ */
+/* TAB 3: 持仓与信号                                  */
+/* ════════════════════════════════════════════════ */
+function PortfolioTab({ regime, regimeDate }: { regime: string; regimeDate: string }) {
+  const [holdings, setHoldings] = useState<Row[]>([]);
+  const [signals, setSignals] = useState<Row[]>([]);
+  const [candidates, setCandidates] = useState<Row[]>([]);
+  const [sigDays, setSigDays] = useState(10);
+  const [candView, setCandView] = useState<'simple' | 'detail'>('simple');
+  const [filters, setFilters] = useState({ minScore: 3.5, minBull: 0, minCont: 0, minC1: 0, limit: 50 });
+  const [loading, setLoading] = useState(true);
+
+  /* 加载持仓 & 信号 */
+  useEffect(() => {
+    Promise.all([
+      fetch('/api/portfolio/holdings').then((r) => r.json()),
+      fetch(`/api/portfolio/signals?days=${sigDays}`).then((r) => r.json()),
+    ])
+      .then(([h, s]) => { setHoldings(h); setSignals(s); })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [sigDays]);
+
+  /* 加载候选池 */
+  const loadCandidates = useCallback(() => {
+    const detail = candView === 'detail' ? '&detail=1' : '';
+    fetch(`/api/portfolio/candidates?min_score=${filters.minScore}&min_bull=${filters.minBull}&min_mfi_cont=${filters.minCont}&min_sector_c1=${filters.minC1}&limit=${filters.limit}${detail}`)
+      .then((r) => r.json())
+      .then(setCandidates)
+      .catch(() => {});
+  }, [filters, candView]);
+
+  useEffect(() => { loadCandidates(); }, [loadCandidates]);
+
+  const signalCols: ColumnsType<Row> = [
+    { title: '日期', dataIndex: 'trade_date', key: 'trade_date', width: 100 },
+    { title: '代码', dataIndex: 'ts_code', key: 'ts_code', width: 100 },
+    { title: '名称', dataIndex: 'stock_name', key: 'stock_name', width: 80 },
+    {
+      title: '信号', dataIndex: 'signal_type', key: 'signal_type', width: 60,
+      render: (v: string) => <Tag color={v === 'BUY' ? 'green' : 'red'}>{v}</Tag>,
+    },
+    { title: '原因', dataIndex: 'signal_reason', key: 'signal_reason', ellipsis: true },
+    { title: '得分', dataIndex: 'score', key: 'score', width: 60 },
+  ];
+
+  /* 候选池简洁视图列 */
+  const candSimpleCols: ColumnsType<Row> = [
+    { title: '代码', dataIndex: 'ts_code', key: 'ts_code', width: 100 },
+    { title: '名称', dataIndex: 'stock_name', key: 'stock_name', width: 80 },
+    { title: '收盘', dataIndex: 'close_qfq', key: 'close_qfq', width: 70 },
+    {
+      title: '涨跌%', dataIndex: 'pct_chg', key: 'pct_chg', width: 70,
+      render: (v: number) => <span style={{ color: v > 0 ? '#ef232a' : v < 0 ? '#14b143' : '#888' }}>{v}%</span>,
+    },
+    { title: '多头', dataIndex: 'ma_bull_score', key: 'ma_bull_score', width: 50 },
+    { title: '主力%', dataIndex: 'mfi_pct', key: 'mfi_pct', width: 60 },
+    { title: '持续', dataIndex: 'mfi_cont_5d', key: 'mfi_cont_5d', width: 50 },
+    { title: '板块', dataIndex: 'sector_code', key: 'sector_code', width: 80 },
+    { title: '综合分', dataIndex: 'composite_score', key: 'composite_score', width: 70, sorter: (a: Row, b: Row) => n(a.composite_score) - n(b.composite_score), defaultSortOrder: 'descend' },
+    {
+      title: '信号', dataIndex: 'signal_type', key: 'signal_type', width: 60,
+      render: (v: string) => v ? <Tag color={v === 'BUY' ? 'green' : v === 'SELL' ? 'red' : 'default'}>{v}</Tag> : '—',
+    },
+  ];
+
+  /* 候选池因子明细列 */
+  const candDetailCols: ColumnsType<Row> = [
+    { title: '代码', dataIndex: 'ts_code', key: 'ts_code', width: 100 },
+    { title: '名称', dataIndex: 'stock_name', key: 'stock_name', width: 80 },
+    { title: '综合分', dataIndex: 'composite_score', key: 'composite_score', width: 70, defaultSortOrder: 'descend', sorter: (a: Row, b: Row) => n(a.composite_score) - n(b.composite_score) },
+    ...['a1', 'a2', 'a3', 'a4', 'b1', 'b2', 'b3', 'b4', 'c1', 'c3', 'c4'].map((k) => ({
+      title: k.toUpperCase(),
+      dataIndex: `${k}_score`,
+      key: `${k}_score`,
+      width: 45,
+      render: (v: number) => <span style={{ color: v >= 4 ? '#4caf50' : v >= 3 ? '#ff9800' : '#f44336' }}>{v}</span>,
+    })),
+    { title: '板块', dataIndex: 'sector_code', key: 'sector_code', width: 80 },
+    { title: '收盘', dataIndex: 'close_qfq', key: 'close_qfq', width: 70 },
+  ];
+
+  /* 评分分解图（因子明细视图第一条） */
+  const topDecompOption = useMemo(() => {
+    if (candView !== 'detail' || candidates.length === 0) return null;
+    return buildScoreDecomposition(candidates[0]);
+  }, [candidates, candView]);
+
+  if (loading) return <Spin style={{ marginTop: 40 }} />;
+
+  return (
+    <div>
+      <Row gutter={16} style={{ marginBottom: 16 }} align="middle">
+        <Col>
+          <Tag color={REGIME_COLOR[regime]} style={{ fontWeight: 700, padding: '4px 16px' }}>
+            {REGIME_LABEL[regime] ?? regime}
+          </Tag>
+        </Col>
+        <Col><Text type="secondary" style={{ fontSize: 12 }}>最新：{regimeDate}</Text></Col>
+      </Row>
+
+      <Row gutter={16}>
+        {/* 持仓 */}
+        <Col span={12}>
+          <Title level={5}>当前持仓</Title>
+          {holdings.length > 0 ? holdings.map((row) => {
+            const pct = n(row.pct_chg_today);
+            const sc = n(row.score);
+            return (
+              <Card key={String(row.ts_code)} size="small" variant="borderless" style={{ marginBottom: 8 }}>
+                <Row justify="space-between" align="middle">
+                  <Col>
+                    <Text strong style={{ fontSize: 15 }}>{String(row.stock_name)}</Text>
+                    <Text type="secondary" style={{ fontSize: 11, marginLeft: 6 }}>{String(row.ts_code)}</Text>
+                  </Col>
+                  <Col>
+                    <span style={{ fontSize: 18, fontWeight: 700, color: pct > 0 ? '#ef232a' : pct < 0 ? '#14b143' : '#888' }}>
+                      {pct >= 0 ? '+' : ''}{pct.toFixed(2)}%
+                    </span>
+                  </Col>
+                </Row>
+                <Row gutter={16} style={{ marginTop: 8, fontSize: 12, color: '#888' }}>
+                  <Col>权重 <Text strong>{n(row.weight_pct).toFixed(0)}%</Text></Col>
+                  <Col>得分 <Text strong>{sc.toFixed(2)}</Text></Col>
+                  <Col>持仓 <Text strong>{n(row.hold_days)} 天</Text></Col>
+                  <Col>建仓 <Text strong>{String(row.entry_date ?? '')}</Text></Col>
+                </Row>
+                <div style={{ marginTop: 6, background: '#222', borderRadius: 3, height: 4 }}>
+                  <div style={{ background: '#4fc3f7', height: 4, borderRadius: 3, width: `${sc / 5 * 100}%` }} />
+                </div>
+              </Card>
+            );
+          }) : (
+            <Text type="secondary">当前空仓（RISK 状态或无信号）</Text>
+          )}
+        </Col>
+
+        {/* 信号 */}
+        <Col span={12}>
+          <Row align="middle" gutter={8} style={{ marginBottom: 8 }}>
+            <Col><Title level={5} style={{ margin: 0 }}>最近信号</Title></Col>
+            <Col>
+              <Slider min={5} max={30} value={sigDays} onChange={setSigDays}
+                style={{ width: 120 }} tooltip={{ formatter: (v) => `${v}天` }} />
+            </Col>
+          </Row>
+          {signals.length > 0 ? (
+            <Table dataSource={signals} columns={signalCols} rowKey={(r) => `${r.trade_date}_${r.ts_code}`}
+              size="small" pagination={false} scroll={{ y: 340 }} />
+          ) : (
+            <Text type="secondary">最近 {sigDays} 日无 BUY/SELL 信号</Text>
+          )}
+        </Col>
+      </Row>
+
+      {/* 候选池筛选 */}
+      <Title level={5} style={{ marginTop: 24 }}>候选池筛选</Title>
+      <Row gutter={12} align="middle" style={{ marginBottom: 12 }}>
+        <Col>
+          <Segmented
+            size="small"
+            value={candView}
+            onChange={(v) => setCandView(v as 'simple' | 'detail')}
+            options={[{ label: '简洁视图', value: 'simple' }, { label: '因子明细', value: 'detail' }]}
+          />
+        </Col>
+        <Col>
+          <Text type="secondary" style={{ fontSize: 12 }}>最低得分</Text>
+          <InputNumber size="small" min={0} max={5} step={0.1} value={filters.minScore}
+            onChange={(v) => setFilters((f) => ({ ...f, minScore: v ?? 3.5 }))} style={{ width: 70, marginLeft: 4 }} />
+        </Col>
+        <Col>
+          <Text type="secondary" style={{ fontSize: 12 }}>均线多头</Text>
+          <Select size="small" value={filters.minBull} onChange={(v) => setFilters((f) => ({ ...f, minBull: v }))}
+            options={[{ value: 0, label: '不限' }, { value: 1, label: '>=1' }, { value: 2, label: '完全多头' }]}
+            style={{ width: 90, marginLeft: 4 }} />
+        </Col>
+        <Col>
+          <Text type="secondary" style={{ fontSize: 12 }}>主力持续</Text>
+          <Select size="small" value={filters.minCont} onChange={(v) => setFilters((f) => ({ ...f, minCont: v }))}
+            options={[0, 1, 2, 3].map((x) => ({ value: x, label: x === 0 ? '不限' : `>=${x}天` }))}
+            style={{ width: 90, marginLeft: 4 }} />
+        </Col>
+        <Col>
+          <Text type="secondary" style={{ fontSize: 12 }}>板块强度</Text>
+          <Select size="small" value={filters.minC1} onChange={(v) => setFilters((f) => ({ ...f, minC1: v }))}
+            options={[0, 3, 4, 5].map((x) => ({ value: x, label: x === 0 ? '不限' : `>=${x}` }))}
+            style={{ width: 80, marginLeft: 4 }} />
+        </Col>
+        <Col>
+          <Text type="secondary" style={{ fontSize: 12 }}>数量</Text>
+          <InputNumber size="small" min={10} max={200} step={10} value={filters.limit}
+            onChange={(v) => setFilters((f) => ({ ...f, limit: v ?? 50 }))} style={{ width: 70, marginLeft: 4 }} />
+        </Col>
+      </Row>
+
+      <Text type="secondary" style={{ fontSize: 12 }}>共 {candidates.length} 条</Text>
+      <Table
+        dataSource={candidates}
+        columns={candView === 'simple' ? candSimpleCols : candDetailCols}
+        rowKey="ts_code"
+        size="small"
+        pagination={false}
+        scroll={{ y: 400 }}
+        style={{ marginTop: 4 }}
+      />
+
+      {topDecompOption && candidates.length > 0 && (
+        <div style={{ marginTop: 12 }}>
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            评分分解 — {String(candidates[0].stock_name)} ({String(candidates[0].ts_code)})
+          </Text>
+          <ReactECharts option={topDecompOption} style={{ height: 100 }} />
+        </div>
+      )}
+    </div>
+  );
+}
